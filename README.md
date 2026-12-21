@@ -99,6 +99,26 @@ The service assumes the role it finds under selector `sqs` in the IAM provider c
 
 Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors`, with `public.ecr.aws/nullplatform/*` in `worker.allowedRegistries` and `np-aws-sqs` in its `worker_orchestrated_packages` (the worker then runs with the agent's identity, the one the role trusts), and an AWS cloud provider exposing `account.region` at the NRN or above it.
 
+### Links through the role of each scope
+
+By default a link creates an IAM user and delivers its access key to the application. A link can instead grant access to the queue through the IAM role each scope runs with (see `IAM.STACK` in [nullplatform/scopes](https://github.com/nullplatform/scopes/tree/main/k8s)), so no key is created or delivered.
+
+```hcl
+module "sqs_requirements" {
+  # ...
+  scope_links_enabled         = true
+  scope_links_template_bucket = "<existing private S3 bucket>"
+}
+```
+
+The agent turns it on with two environment variables, both outputs of the module: `SQS_SCOPE_LINK_TEMPLATE_URL` (`scope_links_template_url`) and `SQS_SCOPE_LINK_STACK_ROLE_ARN` (`scope_links_stack_role_arn`). `SQS_SCOPE_ROLE_PREFIX` is the prefix of the scope roles when it is not `nullplatform-scopes`.
+
+- Creating or updating a link asks CloudFormation for the stack `np-scope-link-<link id>`, which creates the link's policy from a fixed template: the six queue actions of a link, on the link's queue only, plus the use of the queue's key when it has one. The template accepts one queue of the account under the managed prefix, and no wildcards.
+- The policy is attached to the role of every active scope of the application whose dimensions include the link's. A role is used only when it carries the `scope_id` and `managed-by` tags the scope role template sets; a scope with no role is skipped with a message.
+- A scope created after the link gets access when the link is updated.
+- Deleting a link detaches the policy from every role that has it and deletes the stack. A link that was made with an IAM user has that user removed too.
+- The permissions role can create and delete those stacks only, from that template, and attach or detach policies under `scope_links_policies_path` on the scope roles only. It cannot create or change roles or write policies. Set `link_users_enabled = false` once no link uses an IAM user, so the role can no longer manage users.
+
 ## How the package is published
 
 Every release publishes a new revision of the package from this repository, in the same run that pushes the worker image ([`.github/workflows/release.yml`](./.github/workflows/release.yml)): the `publish-package` job applies [`sqs/publish`](./sqs/publish), a stack on tofu-modules' `service_package_publish`, which pins this tag's specs and the image by digest. The package version is the release tag, as for the image.

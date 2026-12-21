@@ -1,0 +1,50 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Policy of one link, allowing to use the link's queue and nothing else
+Parameters:
+  LinkId:
+    Type: String
+    AllowedPattern: "^[a-f0-9-]{36}$"
+    ConstraintDescription: must be a link id
+  QueueArn:
+    Type: String
+    AllowedPattern: "^arn:aws:sqs:[a-z0-9-]+:${account_id}:${queue_name_prefix}[A-Za-z0-9_-]*(\\.fifo)?$"
+    ConstraintDescription: must be a queue of this account managed by nullplatform
+  KmsKeyArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:kms:[a-z0-9-]+:${account_id}:key/[a-f0-9-]{36}$"
+    ConstraintDescription: must be empty or a key of this account
+Conditions:
+  HasKey: !Not [!Equals [!Ref KmsKeyArn, ""]]
+Resources:
+  Policy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "sqs-$${LinkId}"
+      Path: "${policies_path}"
+      Description: !Sub "Use of the queue of link $${LinkId}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: UseQueue
+            Effect: Allow
+            Action:
+              - sqs:SendMessage
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:ChangeMessageVisibility
+              - sqs:GetQueueAttributes
+              - sqs:GetQueueUrl
+            Resource: !Ref QueueArn
+          - !If
+            - HasKey
+            - Sid: UseQueueKey
+              Effect: Allow
+              Action:
+                - kms:GenerateDataKey
+                - kms:Decrypt
+              Resource: !Ref KmsKeyArn
+            - !Ref AWS::NoValue
+Outputs:
+  PolicyArn:
+    Value: !Ref Policy

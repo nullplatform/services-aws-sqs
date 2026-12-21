@@ -17,7 +17,7 @@ resource "aws_iam_role" "nullplatform_sqs" {
 }
 
 resource "aws_iam_policy" "this" {
-  for_each = local.iam_create ? local.policy_documents : {}
+  for_each = local.iam_create ? { for k, v in local.policy_documents : k => v if k != "link_users" || var.link_users_enabled } : {}
 
   name        = "${local.policies_name_prefix}_sqs_${each.key}_policy"
   description = "${each.key} permissions for the nullplatform aws-sqs service"

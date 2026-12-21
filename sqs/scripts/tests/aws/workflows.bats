@@ -34,7 +34,7 @@ referenced_files() {
 }
 
 @test "every workflow that touches AWS assumes the role first" {
-	for f in create update delete link link-update unlink; do
+	for f in create update delete link link-update unlink link-role unlink-role; do
 		[ "$(grep -m1 'file:' "$SERVICE_PATH/workflows/aws/$f.yaml")" = '    file: $SERVICE_PATH/utils/assume_role_step' ]
 	done
 }
@@ -51,4 +51,11 @@ referenced_files() {
 	done
 	grep -q 'TOFU_ACTION: destroy' "$SERVICE_PATH/workflows/aws/unlink.yaml"
 	! grep -q 'write_link_outputs' "$SERVICE_PATH/workflows/aws/unlink.yaml"
+}
+
+@test "the role workflows grant and remove access through the scope roles, and unlink still removes a link's user" {
+	grep -q 'LINK_SCOPE_ROLES_ACTION: apply' "$SERVICE_PATH/workflows/aws/link-role.yaml"
+	! grep -q 'do_tofu' "$SERVICE_PATH/workflows/aws/link-role.yaml"
+	grep -q 'LINK_SCOPE_ROLES_ACTION: remove' "$SERVICE_PATH/workflows/aws/unlink-role.yaml"
+	grep -q 'TOFU_ACTION: destroy' "$SERVICE_PATH/workflows/aws/unlink-role.yaml"
 }

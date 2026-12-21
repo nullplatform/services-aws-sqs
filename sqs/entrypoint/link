@@ -22,6 +22,15 @@ case "$SERVICE_ACTION_TYPE" in
     ;;
 esac
 
+# With SQS_SCOPE_LINK_TEMPLATE_URL the link grants access through the IAM role
+# of each scope instead of an IAM user: see scripts/aws/link_scope_roles.
+if [[ -n "${SQS_SCOPE_LINK_TEMPLATE_URL:-}" ]]; then
+  case "$ACTION_TO_EXECUTE" in
+    link | link-update) ACTION_TO_EXECUTE="link-role" ;;
+    unlink) ACTION_TO_EXECUTE="unlink-role" ;;
+  esac
+fi
+
 # The action names a file: refuse anything that is not a plain slug.
 if [[ ! "$ACTION_TO_EXECUTE" =~ ^[A-Za-z0-9_-]+$ ]]; then
   echo "ERROR: invalid action '$ACTION_TO_EXECUTE'" >&2

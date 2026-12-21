@@ -16,10 +16,7 @@
     "schema": {
       "type": "object",
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "required": [
-        "access_key_id",
-        "secret_access_key"
-      ],
+      "required": [],
       "properties": {
         "access_key_id": {
           "type": "string",
@@ -28,7 +25,7 @@
           "readOnly": true,
           "visibleOn": ["read"],
           "editableOn": [],
-          "description": "Access key of the IAM user created for this link (auto-populated after link creation)",
+          "description": "Access key of the IAM user created for this link (auto-populated after link creation; empty when the link grants access through the role of each scope)",
           "order": 1
         },
         "secret_access_key": {
