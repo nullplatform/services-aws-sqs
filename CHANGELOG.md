@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.3](https://github.com/nullplatform/services-aws-sqs/compare/v1.1.2...v1.1.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** bump nullplatform/scopes/worker-bridge from 2.0.9 to 2.0.10 ([#30](https://github.com/nullplatform/services-aws-sqs/issues/30)) ([d9475a2](https://github.com/nullplatform/services-aws-sqs/commit/d9475a297d698e2fff340fc439224505a0b356fb))
+
 ## [1.1.2](https://github.com/nullplatform/services-aws-sqs/compare/v1.1.1...v1.1.2) (2026-12-16)
 
 
