@@ -101,22 +101,38 @@ Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors`, with 
 
 ### Links through the role of each scope
 
-By default a link creates an IAM user and delivers its access key to the application. A link can instead grant access to the queue through the IAM role each scope runs with (see `IAM.STACK` in [nullplatform/scopes](https://github.com/nullplatform/scopes/tree/main/k8s)), so no key is created or delivered.
+By default a link creates an IAM user and delivers its access key to the application. A link can instead grant access to the queue through the IAM role each scope runs with, so no key is created or delivered. The roles are the ones the k8s scope creates with `IAM.STACK` (see [nullplatform/scopes](https://github.com/nullplatform/scopes/tree/main/k8s)).
 
 ```hcl
 module "sqs_requirements" {
   # ...
   scope_links_enabled         = true
   scope_links_template_bucket = "<existing private S3 bucket>"
+
+  # Only when the scope roles module does not use its defaults. They must be
+  # the values of its scope_roles_path and scope_roles_name_prefix.
+  # scope_roles_path        = "/nullplatform/custom-scopes/"
+  # scope_roles_name_prefix = "nullplatform-scopes"
 }
 ```
 
-The agent turns it on with two environment variables, both outputs of the module: `SQS_SCOPE_LINK_TEMPLATE_URL` (`scope_links_template_url`) and `SQS_SCOPE_LINK_STACK_ROLE_ARN` (`scope_links_stack_role_arn`). `SQS_SCOPE_ROLE_PREFIX` is the prefix of the scope roles when it is not `nullplatform-scopes`.
+The agent turns it on with two environment variables, both outputs of the module:
 
-- Creating or updating a link asks CloudFormation for the stack `np-scope-link-<link id>`, which creates the link's policy from a fixed template: the six queue actions of a link, on the link's queue only, plus the use of the queue's key when it has one. The template accepts one queue of the account under the managed prefix, and no wildcards.
-- The policy is attached to the role of every active scope of the application whose dimensions include the link's. A role is used only when it carries the `scope_id` and `managed-by` tags the scope role template sets; a scope with no role is skipped with a message.
+| Variable | Module output |
+| :---- | :---- |
+| `SQS_SCOPE_LINK_TEMPLATE_URL` | `scope_links_template_url` |
+| `SQS_SCOPE_LINK_STACK_ROLE_ARN` | `scope_links_stack_role_arn` |
+
+When the scope roles do not use the prefix `nullplatform-scopes`, set `SQS_SCOPE_ROLE_PREFIX` in the agent too, to the same value as `scope_roles_name_prefix`. With a different value the roles are not found and every scope is skipped.
+
+The permissions boundary of the scope roles must allow what a link grants, or the application is denied although the link succeeded: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes` and `sqs:GetQueueUrl` on the queues, plus `kms:GenerateDataKey` and `kms:Decrypt` on the keys of SSE-KMS queues.
+
+- Creating or updating a link asks CloudFormation for the stack `np-scope-link-<link id>`, which creates the link's policy from a fixed template: the six queue actions of a link, on the link's queue only, plus the use of the queue's key when it has one. The template accepts one queue of the account under the managed prefix, and no wildcards. The stack is created in the region of the template, whatever the region of the queue.
+- The policy is attached to the role of every scope of the application that has not been deleted and whose dimensions include the link's. A role is used only when it carries the `scope_id` and `managed-by` tags the scope role template sets. A scope with no such role is skipped with a message and the link still succeeds: scopes of other types, scopes with IAM off and scopes created before `IAM.STACK` have none.
 - A scope created after the link gets access when the link is updated.
+- A stack is never updated. When the queue's key changed, updating the link detaches the policy, deletes the stack and makes both again, so the application is without access to the queue for a few seconds.
 - Deleting a link detaches the policy from every role that has it and deletes the stack. A link that was made with an IAM user has that user removed too.
+- A role takes 10 managed policies by default (an AWS quota), so a scope can be reached by 10 links.
 - The permissions role can create and delete those stacks only, from that template, and attach or detach policies under `scope_links_policies_path` on the scope roles only. It cannot create or change roles or write policies. Set `link_users_enabled = false` once no link uses an IAM user, so the role can no longer manage users.
 
 ## How the package is published
@@ -147,7 +163,9 @@ nullplatform creates these variables as parameters of the linked application whe
 
 Map them to the standard names your SDK reads (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`) and send to the queue URL.
 
-An SSE-KMS queue also needs the key policy of your key to allow the link user (`kms:GenerateDataKey`, `kms:Decrypt`).
+With [links through the role of each scope](#links-through-the-role-of-each-scope) there is no access key: the link delivers only `ORDERS_QUEUE_AWS_REGION`, and the SDK takes its credentials from the service account of the scope. Do not map `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` in that case.
+
+An SSE-KMS queue also needs the key policy of your key to allow the link user, or the role of the scope (`kms:GenerateDataKey`, `kms:Decrypt`).
 
 A link's KMS permissions are computed when the link is created or updated, not when the queue is. After you switch a queue to SSE-KMS or change its `kms_key_arn`, run a link update on each link of that queue (or recreate it), otherwise its application gets `AccessDenied` from KMS until you do.
 

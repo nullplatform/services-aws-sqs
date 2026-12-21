@@ -12,7 +12,7 @@ Parameters:
   KmsKeyArn:
     Type: String
     Default: ""
-    AllowedPattern: "^$|^arn:aws:kms:[a-z0-9-]+:${account_id}:key/[a-f0-9-]{36}$"
+    AllowedPattern: "^$|^arn:aws:kms:[a-z0-9-]+:${account_id}:key/(mrk-[a-f0-9]{32}|[a-f0-9-]{36})$"
     ConstraintDescription: must be empty or a key of this account
 Conditions:
   HasKey: !Not [!Equals [!Ref KmsKeyArn, ""]]

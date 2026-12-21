@@ -23,7 +23,9 @@ setup() {
 		{"id":101,"status":"active","dimensions":{"environment":"production","country":"us"}},
 		{"id":102,"status":"active","dimensions":{"environment":"development"}},
 		{"id":103,"status":"deleted","dimensions":{"environment":"production"}},
-		{"id":104,"status":"active","dimensions":{"environment":"production"}}]}'
+		{"id":104,"status":"active","dimensions":{"environment":"production"}},
+		{"id":105,"status":"stopped","dimensions":{"environment":"production"}},
+		{"id":106,"status":"deleting","dimensions":{"environment":"production"}}]}'
 	export MOCK_ROLE_TAGS='[{"Key":"scope_id","Value":"SCOPE"},{"Key":"managed-by","Value":"nullplatform-scope-roles"}]'
 
 	cat > "$MOCK_BIN/aws" <<'MOCK'
@@ -56,6 +58,11 @@ case "$*" in
 		if [ -n "${MOCK_GET_ROLE_ERROR:-}" ]; then echo "$MOCK_GET_ROLE_ERROR" >&2; exit 254; fi
 		echo "{\"Role\": {\"RoleName\": \"$name\", \"Tags\": ${MOCK_ROLE_TAGS//SCOPE/$scope}}}" ;;
 	*"iam list-entities-for-policy"*) echo '["nullplatform-scopes-101", "nullplatform-scopes-900"]' ;;
+	*"iam detach-role-policy"*)
+		case "$*" in *"--role-name ${MOCK_DETACH_REFUSED:-none} "*)
+			echo "An error occurred (AccessDenied) when calling the DetachRolePolicy operation" >&2
+			exit 254 ;;
+		esac ;;
 esac
 exit 0
 MOCK
@@ -63,8 +70,8 @@ MOCK
 #!/bin/bash
 echo "np $*" >> "$MOCK_LOG"
 case "$*" in
-	"link read"*) echo "$MOCK_LINK" ;;
-	"scope list"*) echo "$MOCK_SCOPES" ;;
+	"link read"*) echo "$MOCK_LINK"; [ -z "${MOCK_LINK_READ_FAILS:-}" ] || exit 1 ;;
+	"scope list"*) echo "$MOCK_SCOPES"; [ -z "${MOCK_SCOPE_LIST_FAILS:-}" ] || exit 1 ;;
 	*) echo "{}" ;;
 esac
 exit 0
@@ -72,8 +79,13 @@ MOCK
 	chmod +x "$MOCK_BIN"/*
 }
 
+# stack <status> [<queue arn> [<key arn>]]
 stack() {
-	jq -cn --arg status "$1" --arg policy "$POLICY_ARN" '{Stacks: [{StackStatus: $status, Outputs: [{OutputKey: "PolicyArn", OutputValue: $policy}]}]}'
+	jq -cn --arg status "$1" --arg policy "$POLICY_ARN" \
+		--arg queue "${2:-arn:aws:sqs:us-west-2:123456789012:np-orders-0f3a6}" --arg key "${3:-}" '{Stacks: [{
+		StackStatus: $status,
+		Parameters: [{ParameterKey: "QueueArn", ParameterValue: $queue}, {ParameterKey: "KmsKeyArn", ParameterValue: $key}],
+		Outputs: [{OutputKey: "PolicyArn", OutputValue: $policy}]}]}'
 }
 
 states() {
@@ -87,7 +99,7 @@ states() {
 	assert_contains "$(cat "$MOCK_LOG")" "aws cloudformation create-stack --stack-name np-scope-link-$LINK_ID --region us-west-2 --template-url https://example-bucket.s3.us-west-2.amazonaws.com/sqs.yaml --role-arn arn:aws:iam::123456789012:role/stack-role --parameters ParameterKey=LinkId,ParameterValue=$LINK_ID ParameterKey=QueueArn,ParameterValue=arn:aws:sqs:us-west-2:123456789012:np-orders-0f3a6 ParameterKey=KmsKeyArn,ParameterValue= --capabilities CAPABILITY_NAMED_IAM"
 }
 
-@test "attaches the policy to the role of each active scope whose dimensions include the link's" {
+@test "attaches the policy to the role of each scope whose dimensions include the link's" {
 	states "$(stack CREATE_COMPLETE)"
 	run_script link_scope_roles
 	[ "$status" -eq 0 ]
@@ -95,10 +107,18 @@ states() {
 	assert_contains "$(cat "$MOCK_LOG")" "aws iam attach-role-policy --role-name nullplatform-scopes-101 --policy-arn $POLICY_ARN"
 	assert_contains "$(cat "$MOCK_LOG")" "aws iam attach-role-policy --role-name nullplatform-scopes-104 --policy-arn $POLICY_ARN"
 	assert_not_contains "$(cat "$MOCK_LOG")" "nullplatform-scopes-102"
-	assert_not_contains "$(cat "$MOCK_LOG")" "nullplatform-scopes-103"
 }
 
-@test "a link with no dimensions reaches every active scope" {
+@test "a stopped scope gets the policy, a deleted or deleting one does not" {
+	states "$(stack CREATE_COMPLETE)"
+	run_script link_scope_roles
+	[ "$status" -eq 0 ]
+	assert_contains "$(cat "$MOCK_LOG")" "aws iam attach-role-policy --role-name nullplatform-scopes-105 --policy-arn $POLICY_ARN"
+	assert_not_contains "$(cat "$MOCK_LOG")" "nullplatform-scopes-103"
+	assert_not_contains "$(cat "$MOCK_LOG")" "nullplatform-scopes-106"
+}
+
+@test "a link with no dimensions reaches every scope" {
 	states "$(stack CREATE_COMPLETE)"
 	export MOCK_LINK='{"entity_nrn":"organization=1:account=2:namespace=3:application=4","dimensions":{}}'
 	run_script link_scope_roles
@@ -147,7 +167,7 @@ states() {
 	[ "$status" -eq 0 ]
 	assert_contains "$captured_stderr" "Role nullplatform-scopes-101 does not carry the tags of the role of scope 101: skipped."
 	assert_not_contains "$(cat "$MOCK_LOG")" "attach-role-policy"
-	assert_contains "$captured_stderr" "WARNING: no scope of the application has a role to attach the link to."
+	assert_contains "$captured_stderr" "WARNING: the link was not attached to any role: no scope of the application has one."
 }
 
 @test "fails when a role cannot be read" {
@@ -219,4 +239,77 @@ states() {
 	LINK_SCOPE_ROLES_ACTION=remove run_script link_scope_roles
 	[ "$status" -ne 0 ]
 	assert_contains "$captured_stderr" "ERROR: stack np-scope-link-$LINK_ID could not be deleted (DELETE_FAILED)"
+}
+
+@test "a queue whose key changed gets its policy made again and attached again" {
+	local key="arn:aws:kms:us-west-2:123456789012:key/11111111-2222-3333-4444-555555555555"
+	states "$(stack CREATE_COMPLETE)" "$(stack DELETE_IN_PROGRESS)" none "$(stack CREATE_COMPLETE "" "$key")"
+	CONTEXT=$(link_context '{"queue_arn":"arn:aws:sqs:us-west-2:123456789012:np-orders-0f3a6","encryption_key_type":"sse-kms","kms_key_arn":"alias/orders"}' '{}')
+	run_script link_scope_roles
+	[ "$status" -eq 0 ]
+	assert_contains "$captured_stdout" "The queue or its key changed since the policy of link $LINK_ID was made: replacing it"
+	assert_contains "$(cat "$MOCK_LOG")" "aws iam detach-role-policy --role-name nullplatform-scopes-900 --policy-arn $POLICY_ARN"
+	assert_contains "$(cat "$MOCK_LOG")" "aws cloudformation delete-stack --stack-name np-scope-link-$LINK_ID"
+	assert_contains "$(cat "$MOCK_LOG")" "ParameterKey=KmsKeyArn,ParameterValue=$key"
+	assert_contains "$(cat "$MOCK_LOG")" "aws iam attach-role-policy --role-name nullplatform-scopes-104 --policy-arn $POLICY_ARN"
+}
+
+@test "a stack whose deletion failed is detached from its roles before it is removed" {
+	states "$(stack DELETE_FAILED)" "$(stack DELETE_IN_PROGRESS)" none "$(stack CREATE_COMPLETE)"
+	run_script link_scope_roles
+	[ "$status" -eq 0 ]
+	local log
+	log=$(cat "$MOCK_LOG")
+	assert_contains "$log" "aws iam detach-role-policy --role-name nullplatform-scopes-101 --policy-arn $POLICY_ARN"
+	local detach_line delete_line
+	detach_line=$(grep -n "detach-role-policy" "$MOCK_LOG" | head -1 | cut -d: -f1)
+	delete_line=$(grep -n "delete-stack" "$MOCK_LOG" | head -1 | cut -d: -f1)
+	[ "$detach_line" -lt "$delete_line" ]
+}
+
+@test "fails when the scopes cannot be listed, even if the answer is JSON" {
+	states "$(stack CREATE_COMPLETE)"
+	export MOCK_SCOPE_LIST_FAILS=1 MOCK_SCOPES='{"message":"unauthorized"}'
+	run_script link_scope_roles
+	[ "$status" -ne 0 ]
+	assert_contains "$captured_stderr" "ERROR: could not list the scopes of application 4."
+	assert_not_contains "$(cat "$MOCK_LOG")" "np link patch"
+}
+
+@test "fails when the answer to the scope list is not a list" {
+	states "$(stack CREATE_COMPLETE)"
+	export MOCK_SCOPES='{"message":"unauthorized"}'
+	run_script link_scope_roles
+	[ "$status" -ne 0 ]
+	assert_contains "$captured_stderr" "ERROR: could not list the scopes of application 4."
+	assert_not_contains "$(cat "$MOCK_LOG")" "np link patch"
+}
+
+@test "fails when the link cannot be read" {
+	states "$(stack CREATE_COMPLETE)"
+	export MOCK_LINK_READ_FAILS=1 MOCK_LINK='{"message":"not found"}'
+	run_script link_scope_roles
+	[ "$status" -ne 0 ]
+	assert_contains "$captured_stderr" "ERROR: could not read link $LINK_ID."
+	assert_not_contains "$(cat "$MOCK_LOG")" "np link patch"
+}
+
+@test "the stack is made in the region of the template, whatever the region of the queue" {
+	states none "$(stack CREATE_COMPLETE "arn:aws:sqs:eu-west-1:123456789012:np-orders-0f3a6")"
+	CONTEXT=$(link_context '{"queue_arn":"arn:aws:sqs:eu-west-1:123456789012:np-orders-0f3a6"}' '{}')
+	REGION="eu-west-1" run_script link_scope_roles
+	[ "$status" -eq 0 ]
+	assert_contains "$(cat "$MOCK_LOG")" "aws cloudformation create-stack --stack-name np-scope-link-$LINK_ID --region us-west-2 "
+	assert_contains "$(cat "$MOCK_LOG")" "{\"attributes\":{\"aws_region\":\"eu-west-1\"}}"
+}
+
+@test "remove tries every role and keeps the stack when a detach is refused" {
+	states "$(stack CREATE_COMPLETE)"
+	export MOCK_DETACH_REFUSED="nullplatform-scopes-101"
+	LINK_SCOPE_ROLES_ACTION=remove run_script link_scope_roles
+	[ "$status" -ne 0 ]
+	assert_contains "$captured_stderr" "ERROR: could not detach the link policy from nullplatform-scopes-101"
+	assert_contains "$captured_stdout" "Detached the link policy from nullplatform-scopes-900"
+	assert_contains "$captured_stderr" "the link policy is still attached to: nullplatform-scopes-101. Stack np-scope-link-$LINK_ID was not deleted."
+	assert_not_contains "$(cat "$MOCK_LOG")" "delete-stack"
 }
