@@ -41,6 +41,18 @@ run_action() { # script type [slug]
 	[[ "$output" == *"[$SERVICE_PATH/workflows/aws/unlink.yaml]"* ]]
 }
 
+@test "with SQS_SCOPE_LINK_TEMPLATE_URL link actions run the role workflows" {
+	export SQS_SCOPE_LINK_TEMPLATE_URL="https://example-bucket.s3.us-west-2.amazonaws.com/sqs.yaml"
+	run_action link create
+	[[ "$output" == *"[$SERVICE_PATH/workflows/aws/link-role.yaml]"* ]]
+	run_action link update
+	[[ "$output" == *"[$SERVICE_PATH/workflows/aws/link-role.yaml]"* ]]
+	run_action link delete
+	[[ "$output" == *"[$SERVICE_PATH/workflows/aws/unlink-role.yaml]"* ]]
+	run_action service create
+	[[ "$output" == *"[$SERVICE_PATH/workflows/aws/create.yaml]"* ]]
+}
+
 @test "passes the overrides workflow only when one exists under OVERRIDES_PATH" {
 	export OVERRIDES_PATH="$BATS_TEST_TMPDIR/overrides"
 	mkdir -p "$OVERRIDES_PATH/workflows/aws"

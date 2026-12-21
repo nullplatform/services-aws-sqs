@@ -71,3 +71,55 @@ variable "state_bucket_name" {
   description = "Name of the existing S3 bucket holding the tofu state for every SQS service. The agent receives it as SQS_S3_STATE_BUCKET; this grants the permissions role access to the services/sqs/ prefix of it."
   type        = string
 }
+
+variable "link_users_enabled" {
+  description = "Let the permissions role create the IAM user and access key of each link. Set it to false once every link grants access through the scope roles (scope_links_enabled)."
+  type        = bool
+  default     = true
+}
+
+variable "scope_links_enabled" {
+  description = "Let links grant access through the IAM role of each scope: the permissions role asks CloudFormation for the link's policy, from a fixed template, and attaches it to the scope roles. The agent turns it on with SQS_SCOPE_LINK_TEMPLATE_URL and SQS_SCOPE_LINK_STACK_ROLE_ARN."
+  type        = bool
+  default     = false
+}
+
+variable "scope_links_template_bucket" {
+  description = "Name of an existing private S3 bucket, in the provider's region, where the link policy template is stored. No workload identity may write to it. Required when scope_links_enabled is true."
+  type        = string
+  default     = ""
+}
+
+variable "scope_links_policies_path" {
+  description = "IAM path of the link policies. Scope roles only ever get policies under it."
+  type        = string
+  default     = "/nullplatform/scope-links/"
+
+  validation {
+    condition     = can(regex("^/([A-Za-z0-9_+=,.@/-]+/)+$", var.scope_links_policies_path))
+    error_message = "scope_links_policies_path must start and end with / and cannot be the root path, e.g. /nullplatform/scope-links/"
+  }
+}
+
+variable "scope_roles_path" {
+  description = "IAM path of the scope roles the link policies are attached to."
+  type        = string
+  default     = "/nullplatform/custom-scopes/"
+
+  validation {
+    condition     = can(regex("^/([A-Za-z0-9_+=,.@/-]+/)+$", var.scope_roles_path))
+    error_message = "scope_roles_path must start and end with / and cannot be the root path, e.g. /nullplatform/custom-scopes/"
+  }
+}
+
+variable "scope_roles_managed_by" {
+  description = "Value of the managed-by tag the scope role template sets. Link policies are attached only to roles that carry it."
+  type        = string
+  default     = "nullplatform-scope-roles"
+}
+
+variable "scope_roles_name_prefix" {
+  description = "Prefix of the scope roles: each one is named <prefix>-<scope id>. The agent receives it as SQS_SCOPE_ROLE_PREFIX when it is not the default."
+  type        = string
+  default     = "nullplatform-scopes"
+}

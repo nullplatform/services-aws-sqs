@@ -137,5 +137,8 @@ prop() {
 	assert_equal "$(jq -r '.attributes.schema.properties.access_key_id.export' "$LINK")" "true"
 	assert_equal "$(jq -c '.attributes.schema.properties.secret_access_key.export' "$LINK")" '{"type":"environment_variable","secret":true}'
 	assert_equal "$(jq -r '.attributes.schema.properties.aws_region.export' "$LINK")" "true"
-	assert_equal "$(jq -c '.attributes.schema.required' "$LINK")" '["access_key_id","secret_access_key"]'
+}
+
+@test "the link requires no credentials: a link through the scope roles has none" {
+	assert_equal "$(jq -c '.attributes.schema.required' "$LINK")" '[]'
 }

@@ -1,0 +1,278 @@
+#!/bin/bash
+# Grants a link access to its queue through the IAM role of each scope of the
+# application, instead of an IAM user with access keys.
+#
+# Used when SQS_SCOPE_LINK_TEMPLATE_URL is set (see entrypoint/link):
+#   - CloudFormation creates the link's policy from that template, using the
+#     service role SQS_SCOPE_LINK_STACK_ROLE_ARN. The template fixes what the
+#     policy allows: the queue actions of a link, on the link's queue.
+#   - The policy is attached to the role of every scope of the application
+#     whose dimensions match the link's. A role is used only if it carries the
+#     tags the scope role template sets.
+#   - A stack is never updated: when the queue or its key changed, the policy
+#     is detached, the stack deleted and both are made again.
+#
+# IAM is global, so the stack lives in the region of the template, whatever the
+# region of the queue.
+#
+# LINK_SCOPE_ROLES_ACTION: apply (default) or remove.
+# Requires: aws, jq, np. Expects: CONTEXT, LINK_ID, REGION.
+set -euo pipefail
+
+for var in LINK_ID REGION; do
+  if [ -z "${!var:-}" ]; then
+    echo "ERROR: ${var} is not set. build_context must run before this script." >&2
+    exit 1
+  fi
+done
+
+STACK_NAME="np-scope-link-${LINK_ID}"
+STACK_WAIT_SECONDS="${SQS_SCOPE_LINK_WAIT_SECONDS:-180}"
+STACK_POLL_SECONDS="${SQS_SCOPE_LINK_POLL_SECONDS:-3}"
+SCOPE_ROLE_PREFIX="${SQS_SCOPE_ROLE_PREFIX:-nullplatform-scopes}"
+SCOPE_ROLE_MANAGED_BY="${SQS_SCOPE_ROLE_MANAGED_BY:-nullplatform-scope-roles}"
+
+# https://<bucket>.s3.<region>.amazonaws.com/<key>
+STACK_REGION=$(echo "${SQS_SCOPE_LINK_TEMPLATE_URL:-}" | sed -n 's#^https://[^/]*\.s3\.\([a-z0-9-]*\)\.amazonaws\.com/.*#\1#p')
+STACK_REGION="${STACK_REGION:-$REGION}"
+
+STACK=""
+
+# Sets STACK to the stack's description, or to "" when there is none.
+read_stack() {
+  local out
+  STACK=""
+  if out=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$STACK_REGION" --output json 2>&1); then
+    STACK=$(echo "$out" | jq -c '.Stacks[0] // empty')
+    return 0
+  fi
+  if [[ "$out" == *"does not exist"* ]]; then
+    return 0
+  fi
+  echo "ERROR: could not read stack ${STACK_NAME}: ${out}" >&2
+  return 1
+}
+
+stack_status() {
+  echo "$STACK" | jq -r '.StackStatus // empty'
+}
+
+wait_stack() {
+  local waited=0
+  while true; do
+    read_stack || return 1
+    if [ -z "$STACK" ] || [[ "$(stack_status)" != *"_IN_PROGRESS" ]]; then
+      return 0
+    fi
+    if [ "$waited" -ge "$STACK_WAIT_SECONDS" ]; then
+      echo "ERROR: stack ${STACK_NAME} is still $(stack_status) after ${STACK_WAIT_SECONDS}s." >&2
+      return 1
+    fi
+    sleep "$STACK_POLL_SECONDS"
+    waited=$((waited + STACK_POLL_SECONDS))
+  done
+}
+
+stack_parameter() {
+  echo "$STACK" | jq -r --arg key "$1" '[.Parameters[]? | select(.ParameterKey == $key) | .ParameterValue][0] // empty'
+}
+
+stack_policy_arn() {
+  echo "$STACK" | jq -r '[.Outputs[]? | select(.OutputKey == "PolicyArn") | .OutputValue][0] // empty'
+}
+
+stack_failure_reason() {
+  aws cloudformation describe-stack-events --stack-name "$STACK_NAME" --region "$STACK_REGION" --output json 2>/dev/null \
+    | jq -r '[.StackEvents[]? | select(.ResourceStatus | endswith("_FAILED")) | .ResourceStatusReason // empty] | last // empty' 2>/dev/null || true
+}
+
+delete_stack() {
+  aws cloudformation delete-stack --stack-name "$STACK_NAME" --region "$STACK_REGION" >/dev/null || return 1
+  wait_stack || return 1
+  if [ -n "$STACK" ]; then
+    echo "ERROR: stack ${STACK_NAME} could not be deleted ($(stack_status)): $(stack_failure_reason)" >&2
+    return 1
+  fi
+}
+
+# The policy only names a key by its ARN: an alias is resolved first.
+resolve_kms_key_arn() {
+  if [ "$(echo "$CONTEXT" | jq -r '.service.attributes.encryption_key_type // "sse-sqs"')" != "sse-kms" ]; then
+    return 0
+  fi
+  local key
+  key=$(echo "$CONTEXT" | jq -r '.service.attributes.kms_key_arn // ""')
+  aws kms describe-key --key-id "$key" --region "$REGION" --query KeyMetadata.Arn --output text
+}
+
+ensure_policy() {
+  local queue_arn kms_key_arn out
+  queue_arn=$(echo "$CONTEXT" | jq -r '.service.attributes.queue_arn // ""')
+  if [ -z "$queue_arn" ]; then
+    echo "ERROR: the service has no queue_arn attribute yet." >&2
+    echo "  The queue must be created before a link can be established." >&2
+    return 1
+  fi
+  if [ -z "${SQS_SCOPE_LINK_STACK_ROLE_ARN:-}" ]; then
+    echo "ERROR: SQS_SCOPE_LINK_STACK_ROLE_ARN is not set." >&2
+    echo "  The agent must provide the service role CloudFormation uses for the link policies." >&2
+    return 1
+  fi
+  kms_key_arn=$(resolve_kms_key_arn)
+
+  wait_stack
+  if [ -n "$STACK" ] && [ "$(stack_status)" != "CREATE_COMPLETE" ]; then
+    echo "Removing stack ${STACK_NAME} left in $(stack_status)"
+    remove_policy
+  elif [ -n "$STACK" ] && { [ "$(stack_parameter QueueArn)" != "$queue_arn" ] || [ "$(stack_parameter KmsKeyArn)" != "$kms_key_arn" ]; }; then
+    echo "The queue or its key changed since the policy of link ${LINK_ID} was made: replacing it"
+    remove_policy
+  fi
+
+  if [ -z "$STACK" ]; then
+    echo "Creating the policy of link ${LINK_ID} for queue ${queue_arn}"
+    out=$(aws cloudformation create-stack \
+      --stack-name "$STACK_NAME" \
+      --region "$STACK_REGION" \
+      --template-url "$SQS_SCOPE_LINK_TEMPLATE_URL" \
+      --role-arn "$SQS_SCOPE_LINK_STACK_ROLE_ARN" \
+      --parameters "ParameterKey=LinkId,ParameterValue=${LINK_ID}" "ParameterKey=QueueArn,ParameterValue=${queue_arn}" "ParameterKey=KmsKeyArn,ParameterValue=${kms_key_arn}" \
+      --capabilities CAPABILITY_NAMED_IAM \
+      --output json 2>&1) || {
+      if [[ "$out" != *"AlreadyExists"* ]]; then
+        echo "ERROR: could not create stack ${STACK_NAME}: ${out}" >&2
+        echo "  The agent may only create it from the link policy template and with its service role." >&2
+        return 1
+      fi
+    }
+    wait_stack
+    if [ "$(stack_status)" != "CREATE_COMPLETE" ]; then
+      echo "ERROR: stack ${STACK_NAME} ended as $(stack_status): $(stack_failure_reason)" >&2
+      return 1
+    fi
+  fi
+
+  POLICY_ARN=$(stack_policy_arn)
+  if [ -z "$POLICY_ARN" ]; then
+    echo "ERROR: stack ${STACK_NAME} has no PolicyArn output." >&2
+    return 1
+  fi
+  echo "Link policy: ${POLICY_ARN}"
+}
+
+# Prints the id of every scope of the link's application that has not been
+# deleted and whose dimensions include the link's.
+matching_scope_ids() {
+  local link application_id scopes
+  if ! link=$(np link read --id "$LINK_ID" --format json) || ! echo "$link" | jq -e 'type == "object" and has("entity_nrn")' >/dev/null 2>&1; then
+    echo "ERROR: could not read link ${LINK_ID}." >&2
+    return 1
+  fi
+  application_id=$(echo "$link" | jq -r '.entity_nrn // ""' | sed -n 's/.*application=\([0-9][0-9]*\).*/\1/p')
+  if [ -z "$application_id" ]; then
+    echo "ERROR: link ${LINK_ID} does not belong to an application." >&2
+    return 1
+  fi
+  if ! scopes=$(np scope list --application-id "$application_id" --all --limit 200 --format json) \
+    || ! echo "$scopes" | jq -e 'type == "array" or (type == "object" and has("results"))' >/dev/null 2>&1; then
+    echo "ERROR: could not list the scopes of application ${application_id}." >&2
+    return 1
+  fi
+  jq -rn --argjson link "$link" --argjson scopes "$scopes" '
+    ($link.dimensions // {}) as $wanted
+    | ($scopes | if type == "array" then . else .results end)[]
+    | select(.status != "deleted" and .status != "deleting")
+    | select((.dimensions // {}) as $have | $wanted | to_entries | all($have[.key] == .value))
+    | .id'
+}
+
+# A role is the scope's own only with the tags the scope role template sets.
+# Returns 1 when the scope has no such role, 2 when the role cannot be read.
+scope_role_name() {
+  local scope_id="$1" role_name out
+  role_name="${SCOPE_ROLE_PREFIX}-${scope_id}"
+  if ! out=$(aws iam get-role --role-name "$role_name" --output json 2>&1); then
+    if [[ "$out" == *"NoSuchEntity"* ]]; then
+      echo "Scope ${scope_id} has no role ${role_name} yet: skipped." >&2
+      return 1
+    fi
+    echo "ERROR: could not read role ${role_name}: ${out}" >&2
+    return 2
+  fi
+  if [ "$(echo "$out" | jq -r --arg scope "$scope_id" --arg by "$SCOPE_ROLE_MANAGED_BY" '
+      (.Role.Tags // [] | map({(.Key): .Value}) | add // {}) as $tags
+      | $tags.scope_id == $scope and $tags["managed-by"] == $by')" != "true" ]; then
+    echo "Role ${role_name} does not carry the tags of the role of scope ${scope_id}: skipped." >&2
+    return 1
+  fi
+  echo "$role_name"
+}
+
+attach_to_scopes() {
+  local scope_ids scope_id role_name rc attached=0
+  scope_ids=$(matching_scope_ids) || return 1
+  for scope_id in $scope_ids; do
+    rc=0
+    role_name=$(scope_role_name "$scope_id") || rc=$?
+    [ "$rc" -eq 1 ] && continue
+    [ "$rc" -eq 0 ] || return 1
+    aws iam attach-role-policy --role-name "$role_name" --policy-arn "$POLICY_ARN"
+    echo "Attached the link policy to ${role_name}"
+    attached=$((attached + 1))
+  done
+  if [ "$attached" -eq 0 ]; then
+    echo "WARNING: the link was not attached to any role: no scope of the application has one." >&2
+    echo "  Update the link once a scope has its role to grant it access." >&2
+  fi
+}
+
+# Every role that has the policy, not only the scopes that match today: a scope
+# may have changed or been stopped since the link was made.
+detach_from_roles() {
+  local roles role_name out failed=""
+  roles=$(aws iam list-entities-for-policy --policy-arn "$POLICY_ARN" --entity-filter Role --query 'PolicyRoles[].RoleName' --output json) || return 1
+  for role_name in $(echo "$roles" | jq -r '.[]?'); do
+    if out=$(aws iam detach-role-policy --role-name "$role_name" --policy-arn "$POLICY_ARN" 2>&1); then
+      echo "Detached the link policy from ${role_name}"
+    else
+      echo "ERROR: could not detach the link policy from ${role_name}: ${out}" >&2
+      failed="${failed} ${role_name}"
+    fi
+  done
+  if [ -n "$failed" ]; then
+    echo "ERROR: the link policy is still attached to:${failed}. Stack ${STACK_NAME} was not deleted." >&2
+    return 1
+  fi
+}
+
+# Detaches the policy of the stack from every role and deletes the stack.
+remove_policy() {
+  POLICY_ARN=$(stack_policy_arn)
+  if [ -n "$POLICY_ARN" ]; then
+    detach_from_roles || return 1
+  fi
+  delete_stack
+}
+
+case "${LINK_SCOPE_ROLES_ACTION:-apply}" in
+  apply)
+    ensure_policy
+    attach_to_scopes
+    echo "Writing link attributes for link ${LINK_ID}"
+    np link patch --id "$LINK_ID" --body "$(jq -cn --arg region "$REGION" '{attributes: {aws_region: $region}}')" >/dev/null
+    echo "Link attributes updated."
+    ;;
+  remove)
+    wait_stack
+    if [ -z "$STACK" ]; then
+      echo "Link ${LINK_ID} has no policy stack: nothing to remove."
+    else
+      remove_policy
+      echo "Deleted stack ${STACK_NAME}"
+    fi
+    ;;
+  *)
+    echo "ERROR: LINK_SCOPE_ROLES_ACTION must be apply or remove, got '${LINK_SCOPE_ROLES_ACTION}'" >&2
+    exit 1
+    ;;
+esac
