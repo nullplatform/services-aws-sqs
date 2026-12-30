@@ -1,0 +1,32 @@
+name: worker
+
+# The image's worker (worker/): its tests, the console's against ElasticMQ with the compiled
+# worker, typecheck and lint. Runs on every pull request, and gates the release.
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2 # the Dockerfile builds with oven/bun:1.4.2-alpine: move both together
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint
+      - run: bun run test
+      - run: bun run build
+      - run: bun run test:integration
+        env:
+          WORKER_BINARY: dist/worker

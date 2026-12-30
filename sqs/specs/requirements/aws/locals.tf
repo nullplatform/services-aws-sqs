@@ -15,6 +15,12 @@ locals {
     Module    = local.iam_module_name
   })
 
+  # Not set, the service's role may use any key its queues are created with; the console's role, none.
+  # A policy cannot name no resource, and whether there are keys may not be known until apply: with an empty
+  # list the service's policy names a key that does not exist, which allows nothing.
+  service_kms_key_arns = var.kms_key_arns == null ? ["*"] : length(var.kms_key_arns) > 0 ? var.kms_key_arns : ["arn:aws:kms:*:${local.account_id}:key/none"]
+  console_kms_key_arns = var.kms_key_arns == null ? [] : var.kms_key_arns
+
   policy_documents = {
     queues = jsonencode({
       Version = "2012-10-17"
@@ -66,7 +72,7 @@ locals {
         Sid      = "UseQueueKeys"
         Effect   = "Allow"
         Action   = ["kms:DescribeKey", "kms:GenerateDataKey", "kms:Decrypt"]
-        Resource = var.kms_key_arns
+        Resource = local.service_kms_key_arns
       }]
     })
 

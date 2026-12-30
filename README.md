@@ -14,6 +14,7 @@ Creates one queue per service instance, always encrypted, and hands each linked 
 | Access policy | Only the queue owner, or the accounts, users and roles you list, separately for sending and receiving |
 | Dead letters | Optional dead-letter queue with a maximum receives, and an optional redrive allow policy (all / by queue / deny all) |
 | Tags | Your tags plus the platform's; the agent role can only touch resources it created |
+| Queue console | Optional: look at a queue and work its dead letters from nullplatform, see [The queue console](#the-queue-console) |
 
 ## Links
 
@@ -28,7 +29,9 @@ sqs/
 ├── specs/
 │   ├── service-spec.json.tpl      # the form the developer sees
 │   ├── links/connect.json.tpl
-│   └── requirements/aws/          # IAM role the agent assumes
+│   ├── links/connect/actions/     # the queue console's six link actions
+│   ├── checklist/                 # suggested checklist items for approving its changes
+│   └── requirements/aws/          # IAM role the agent assumes, and the queue console's
 ├── publish/                       # publishes the service as a package (release workflow only)
 ├── deployment/                    # the queue, its policy and redrive policies
 ├── permissions/                   # link: IAM user, policy and access key
@@ -38,6 +41,7 @@ sqs/
 ├── entrypoint/                    # action routing
 ├── workflows/aws/                 # one file per action
 └── values.yaml                    # static config, not exposed in the UI
+worker/                            # the image's process: runs entrypoint/, and the queue console
 ```
 
 ## Install in your organization
@@ -64,7 +68,7 @@ module "sqs_requirements" {
   source            = "git::https://github.com/nullplatform/services-aws-sqs.git//sqs/specs/requirements/aws?ref=vX.Y.Z"
   cluster_name      = "<nullplatform agent cluster>"
   state_bucket_name = "<existing S3 bucket for the tofu state>"
-  # kms_key_arns: the keys your teams use; the default lets the role use any key.
+  # kms_key_arns: the keys of your SSE-KMS queues. Without it the service's role may use any key.
 }
 
 # The agent role must be allowed to assume it: add it to the assume_role_arns
@@ -131,6 +135,82 @@ An SSE-KMS queue also needs the key policy of your key to allow the link user (`
 
 A link's KMS permissions are computed when the link is created or updated, not when the queue is. After you switch a queue to SSE-KMS or change its `kms_key_arn`, run a link update on each link of that queue (or recreate it), otherwise its application gets `AccessDenied` from KMS until you do.
 
+## The queue console
+
+The console shows how a queue is doing and helps with what failed: its counters and settings, a sample of its dead-letter queue, and sending messages back. It is off until you turn it on. Its page is a UI plugin; this repository has what runs behind it.
+
+Each operation is a custom action of the link, declared in [`sqs/specs/links/connect/actions/`](./sqs/specs/links/connect/actions), and answers in the same call that executes it:
+
+| Action | What it does | Parameters | Needs on the link | Result kept on the action |
+|---|---|---|---|---|
+| `queue-overview` | Counters, settings and the last redrive. Receives no message | none | `service:link:read` | No |
+| `read-dead-letters` | A sample of the dead-letter queue, masked | `limit`: 10, 25 or 50 | `service:link:read` | No |
+| `redrive-message` | Sends one message back to the queue | `message_id` | `service:link:write` | Yes |
+| `delete-message` | Deletes one message | `message_id` | `service:link:write` | Yes |
+| `start-redrive` | Sends every message back, at a rate | `max_per_second`: 1 to 50, 10 by default | `service:link:write` | Yes |
+| `cancel-redrive` | Stops it. What already moved stays moved | none | `service:link:write` | Yes |
+
+A read's answer is encrypted to the browser tab that asked, and stored nowhere. A write keeps message IDs and counts, never a body. How each one runs, every setting, limit and error code are in [`worker/README.md`](./worker/README.md).
+
+### Turn it on
+
+**1. The role.** The console has an IAM role of its own, one per AWS account. The application gains nothing: the link's user stays as it is, and existing links work without an update. For each action the worker assumes the role with a session policy that names one queue and its dead-letter queue.
+
+```hcl
+module "sqs_requirements" {
+  # ... as in the installation above
+  console_enabled           = true
+  console_trusted_role_arns = ["arn:aws:iam::<account id>:role/<the console worker's role>"]
+}
+```
+
+The role can read, receive, send and delete messages of queues named `np-*`. It cannot create, change, purge or delete a queue. For a dead-letter queue created outside nullplatform, add its ARN to `console_extra_queue_arns`: the console never sends to it.
+
+**2. The worker.** Run a second worker of this same image with an AWS identity of its own, the one in `console_trusted_role_arns`, and these variables:
+
+| Variable | Value |
+|---|---|
+| `SQS_CONSOLE_ROLE_ARN` | The module's output `console_role_arn`. Without it the worker answers the console's actions with `CONSOLE_NOT_CONFIGURED` |
+| `SQS_CONSOLE_SHOW_BODIES` | `1` to show message bodies and attribute values, masked. Off by default |
+| `SQS_CONSOLE_ALLOW_WRITES` | `1` to allow the four changes. Off by default |
+
+A worker opens queues of one AWS account, its role's. With several accounts, run one worker for each and route by NRN or dimensions.
+
+**3. The channel.** Add an agent channel of source `service` to that worker, and leave the six actions out of the service's own channel:
+
+| Channel | `service.specification.slug` | `specification.slug` |
+|---|---|---|
+| The console's | `np-aws-sqs` (`aws-sqs` for a copy you registered) | `$in` the six slugs |
+| The service's | the same | `$nin` the six slugs |
+
+**4. The action specifications.** The published package does not include the link actions, so the console needs a copy of the service registered in your organization. Create the six on that copy's link specification, from the files in `sqs/specs/links/connect/actions/`.
+
+The order, now and when you update: the worker first, or together with the specifications, and the page last. An older worker refuses a parameter it does not know, and the page may ask for what an older worker does not have.
+
+### Open a dead-letter queue
+
+The console opens a dead-letter queue only when that queue names this one, because `dlq_arn` is a text anyone who edits the service can write. In the dead-letter queue's service, set **Redrive allow policy** to **By queue** and add this queue's ARN. Until then the console shows the counters of the main queue and says what is missing.
+
+Where several queues share a dead-letter queue, the console shows only the messages that failed in this one, and does not offer to send all of them back.
+
+### SSE-KMS queues
+
+For queues with their own key, the key's policy must also let the console's role use it: `kms:Decrypt` to read, and `kms:GenerateDataKey` to send back. The role gets both on the keys of `kms_key_arns`, through SQS only. Without `kms_key_arns` it has no KMS permission, and the console cannot read or send back messages of those queues: it answers `KMS_ACCESS_DENIED`, as it does when the key's policy is the one that does not allow it. When you set it, name every key: the service's own role is limited to the same list.
+
+### Approvals
+
+The package configures no approval. To have a person confirm a change, create an approval action for `service:action:create` with a checklist. [`sqs/specs/checklist`](./sqs/specs/checklist) suggests one item for `redrive-message`, `delete-message` and `start-redrive`, and [`examples/org-stack`](./sqs/specs/checklist/examples/org-stack) puts them together. Create it **without dimensions**: two links with different dimensions can reach the same queue, and a rule for one would not cover the other.
+
+An approved action does not run by itself. Whoever asked for it runs it from the console, and the worker looks for the message again then. It can run until 7 days after it was asked for; after that it has to be asked for again. An approval of `start-redrive` is for everything the dead-letter queue holds when it runs, at the speed of the request. The request has no count: look at the queue in the console before you approve.
+
+### What it costs
+
+SQS bills by request, and the worker asks for nothing by itself: every request comes from an action someone executed. The limits are in the worker, and a setting can only lower them:
+
+- `start-redrive` does not start when what the dead-letter queue holds, plus what may have been sent back in the last 24 hours, is over 10,000 messages. It always has a rate, 50 messages a second at the most. Your consumers process every message again, and that is what costs.
+- That limit is checked at the start. Messages that fail again while a redrive runs return to the dead-letter queue and are moved again, round and round, so a redrive can go over it. It goes on until someone stops it, or for the 36 hours SQS lets one run. Fix the cause before you start one, and cancel it if its count keeps growing.
+- Each queue gets at most 20,000 SQS requests a day from a worker. Part of them is kept for changes and for stopping a redrive.
+
 ## Local testing
 
 Set `aws_profile` in `values.yaml`, run `aws sso login --profile <name>`, and start the agent with `np package run` (below). With no IAM provider configured, the service runs on that profile's credentials.
@@ -140,6 +220,16 @@ Unit tests run with [bats-core](https://github.com/bats-core/bats-core):
 ```bash
 bats sqs/scripts/tests/aws/ sqs/utils/tests/
 ```
+
+The modules with tests of their own run with `tofu test`, without an AWS account:
+
+```bash
+for dir in sqs/specs/requirements/aws sqs/specs/checklist; do
+  tofu -chdir="$dir" init -backend=false && tofu -chdir="$dir" test
+done
+```
+
+The worker's tests, and how to run the console on your machine, are in [`worker/README.md`](./worker/README.md).
 
 ## Run locally as a package
 
@@ -201,7 +291,8 @@ it: the release publishes the image and registers the artifact.
 | branch-validation | PR | branch named `feat/…`, `fix/…`, `chore/…` |
 | conventional-commit | PR | commit messages (release-please reads them) |
 | shellcheck | PR | every bash script |
-| tests | PR | BATS unit tests, `do_tofu` version pin, and `tofu validate` of the four stacks (deployment, permissions, requirements, publish) |
+| tests | PR | BATS unit tests, `do_tofu` version pin, `tofu validate` of the five stacks (deployment, permissions, requirements, checklist, publish), and `tofu test` of requirements and checklist |
+| worker | PR, and before each release | the worker's typecheck, lint and tests, and the compiled worker against ElasticMQ |
 | trivy | PR | IaC misconfiguration and image scan, to the Security tab |
 | beta | PR (opened, push, reopened) | publish-test-image-oci: pushes `beta/<image>:test-<branch>-<short sha>` and registers it as a nullplatform artifact |
 | release | push to `main` | release-please → build and push `vX.Y.Z` and `latest` to ECR Public → nullplatform artifact → GitHub release |
