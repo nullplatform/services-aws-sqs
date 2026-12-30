@@ -139,3 +139,35 @@ prop() {
 	assert_equal "$(jq -r '.attributes.schema.properties.aws_region.export' "$LINK")" "true"
 	assert_equal "$(jq -c '.attributes.schema.required' "$LINK")" '["access_key_id","secret_access_key"]'
 }
+
+# The queue console's link actions: the image's worker runs them (worker/).
+CONSOLE_ACTIONS="cancel-redrive delete-message queue-overview read-dead-letters redrive-message start-redrive"
+
+@test "the link offers the console's six actions, and only those" {
+	assert_equal "$(jq -r .slug "$SERVICE_PATH"/specs/links/connect/actions/*.json.tpl | sort | xargs)" "$CONSOLE_ACTIONS"
+}
+
+@test "each console action's file and name give its slug" {
+	for slug in $CONSOLE_ACTIONS; do
+		file="$SERVICE_PATH/specs/links/connect/actions/$slug.json.tpl"
+		assert_equal "$(jq -r .slug "$file")" "$slug"
+		assert_equal "$(jq -r '.name | ascii_downcase | gsub(" "; "-")' "$file")" "$slug"
+	done
+}
+
+@test "every console action is custom and runs only when it is executed" {
+	for slug in $CONSOLE_ACTIONS; do
+		file="$SERVICE_PATH/specs/links/connect/actions/$slug.json.tpl"
+		assert_equal "$(jq -r .type "$file")" "custom"
+		assert_equal "$(jq -r .annotations.execution "$file")" "sync"
+	done
+}
+
+@test "what a read answers is never stored, and what a write did is" {
+	for slug in queue-overview read-dead-letters; do
+		assert_equal "$(jq -r .annotations.persist_result "$SERVICE_PATH/specs/links/connect/actions/$slug.json.tpl")" "false"
+	done
+	for slug in redrive-message delete-message start-redrive cancel-redrive; do
+		assert_equal "$(jq -r .annotations.persist_result "$SERVICE_PATH/specs/links/connect/actions/$slug.json.tpl")" "true"
+	done
+}

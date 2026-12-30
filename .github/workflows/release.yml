@@ -50,8 +50,15 @@ jobs:
           fi
           exit "$missing"
 
-  release:
+  # The worker baked into the image must pass its tests before anything is released.
+  worker:
     needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/worker.yml
+
+  release:
+    needs: [preflight, worker]
     uses: nullplatform/actions-nullplatform/.github/workflows/release-publish-oci.yml@v1
     with:
       image_name: agent-plugins/services/sqs

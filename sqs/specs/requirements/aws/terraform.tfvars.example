@@ -9,6 +9,12 @@ state_bucket_name = "<existing S3 bucket for the tofu state>"
 # role_name                  = ""
 # policies_name_prefix       = ""
 # resource_name_prefix       = "np-"
-# kms_key_arns               = ["*"]
+# kms_key_arns               = null # the keys of your SSE-KMS queues; the console's role gets no KMS permission without them
 # iam_create_role            = true
 # iam_resource_tags_json     = {}
+
+# The queue console (off by default)
+# console_enabled            = false
+# console_trusted_role_arns  = []
+# console_extra_queue_arns   = []
+# console_role_name          = ""

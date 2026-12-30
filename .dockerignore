@@ -10,3 +10,8 @@ docs
 tests
 nullplatform
 nullplatform-bindings
+# The worker is compiled inside the build: a local install or build must not reach the image.
+**/node_modules
+worker/dist
+worker/test
+worker/integration
